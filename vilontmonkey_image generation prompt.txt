@@ -1,0 +1,418 @@
+// ==UserScript==
+// @name         Gemini Prompt Queue (Trusted Types Safe)
+// @namespace    https://example.com/
+// @version      4.0
+// @description  Queue prompts and send them one by one in Gemini
+// @match        *://gemini.google.com/*
+// @match        *://*.google.com/*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  function onGeminiPage() {
+    return location.href.includes('gemini.google.com');
+  }
+
+  const PANEL_ID = 'gmq-safe-panel';
+  const DEFAULT_DELAY = 30000;
+
+  let running = false;
+  let prompts = [];
+  let idx = 0;
+  let observerStarted = false;
+
+  function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  function isVisible(el) {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+  }
+
+  function log(msg) {
+    console.log('[GMQ]', msg);
+    const box = document.getElementById('gmq-log');
+    if (!box) return;
+
+    const line = document.createElement('div');
+    line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+    line.style.paddingBottom = '4px';
+    line.style.marginBottom = '4px';
+    line.style.borderBottom = '1px solid #222';
+    box.prepend(line);
+  }
+
+  function updateStatus() {
+    const status = document.getElementById('gmq-status');
+    if (!status) return;
+    status.textContent = (running ? 'Running ' : 'Stopped ') + idx + '/' + prompts.length;
+  }
+
+  function parsePrompts(text) {
+    return text
+      .split(/\n\s*\n/g)
+      .map(x => x.trim())
+      .filter(Boolean);
+  }
+
+  function getPromptBox() {
+    const boxes = [...document.querySelectorAll('[contenteditable="true"]')];
+
+    return boxes
+      .filter(el => {
+        const r = el.getBoundingClientRect();
+        return isVisible(el) && r.width > 200 && r.height > 20;
+      })
+      .sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top)[0] || null;
+  }
+
+  function setPrompt(el, text) {
+    el.focus();
+
+    if (el.isContentEditable) {
+      el.textContent = '';
+      el.dispatchEvent(new InputEvent('input', {
+        bubbles: true,
+        inputType: 'deleteContentBackward',
+        data: null
+      }));
+
+      el.textContent = text;
+      el.dispatchEvent(new InputEvent('input', {
+        bubbles: true,
+        inputType: 'insertText',
+        data: text
+      }));
+
+      return true;
+    }
+
+    if (el.tagName === 'TEXTAREA') {
+      el.value = text;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
+
+    return false;
+  }
+
+  function getSendButton() {
+    return [...document.querySelectorAll('button')].find(btn => {
+      if (!isVisible(btn)) return false;
+      if (btn.id === 'gmq-start' || btn.id === 'gmq-stop') return false;
+      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+
+      const txt = (
+        (btn.innerText || '') + ' ' +
+        (btn.getAttribute('aria-label') || '') + ' ' +
+        (btn.title || '')
+      ).toLowerCase();
+
+      return txt.includes('send');
+    }) || null;
+  }
+
+  function isBusy() {
+    for (const btn of [...document.querySelectorAll('button')]) {
+      const txt = (
+        (btn.innerText || '') + ' ' +
+        (btn.getAttribute('aria-label') || '') + ' ' +
+        (btn.title || '')
+      ).toLowerCase();
+
+      if (
+        txt.includes('stop generating') ||
+        txt.includes('stop response') ||
+        txt === 'stop'
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function waitReady(timeout = 180000) {
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      if (!isBusy()) return true;
+      await sleep(2000);
+    }
+    return false;
+  }
+
+  async function sendOne(prompt) {
+    const box = getPromptBox();
+    if (!box) {
+      log('Prompt box not found');
+      return false;
+    }
+
+    const ok = setPrompt(box, prompt);
+    if (!ok) {
+      log('Could not insert prompt');
+      return false;
+    }
+
+    await sleep(1500);
+
+    const sendBtn = getSendButton();
+    if (!sendBtn) {
+      log('Send button not found');
+      return false;
+    }
+
+    sendBtn.click();
+    log('Sent prompt ' + (idx + 1));
+    return true;
+  }
+
+  async function startQueue() {
+    if (running) return;
+
+    const textarea = document.getElementById('gmq-prompts');
+    const delayInput = document.getElementById('gmq-delay');
+
+    if (!textarea || !delayInput) {
+      log('Panel controls not found');
+      return;
+    }
+
+    prompts = parsePrompts(textarea.value);
+    const delay = Math.max(3000, Number(delayInput.value || DEFAULT_DELAY));
+
+    if (!prompts.length) {
+      alert('Paste at least one prompt');
+      return;
+    }
+
+    running = true;
+    idx = 0;
+    updateStatus();
+    log('Started with ' + prompts.length + ' prompts');
+
+    while (running && idx < prompts.length) {
+      const ready = await waitReady();
+      if (!ready) {
+        log('Timed out waiting for Gemini');
+        break;
+      }
+
+      const sent = await sendOne(prompts[idx]);
+      if (!sent) break;
+
+      idx++;
+      updateStatus();
+
+      if (running && idx < prompts.length) {
+        log('Waiting ' + Math.round(delay / 1000) + ' seconds');
+        await sleep(delay);
+      }
+    }
+
+    running = false;
+    updateStatus();
+    log('Finished');
+  }
+
+  function stopQueue() {
+    running = false;
+    updateStatus();
+    log('Stopped');
+  }
+
+  function make(tag, props = {}, style = {}) {
+    const el = document.createElement(tag);
+
+    for (const [k, v] of Object.entries(props)) {
+      if (k === 'text') {
+        el.textContent = v;
+      } else if (k === 'value') {
+        el.value = v;
+      } else if (k === 'placeholder') {
+        el.placeholder = v;
+      } else if (k === 'type') {
+        el.type = v;
+      } else if (k === 'id') {
+        el.id = v;
+      } else {
+        el.setAttribute(k, v);
+      }
+    }
+
+    Object.assign(el.style, style);
+    return el;
+  }
+
+  function buildPanel() {
+    if (!document.body) return;
+    if (!onGeminiPage()) return;
+    if (document.getElementById(PANEL_ID)) return;
+
+    const panel = make('div', { id: PANEL_ID }, {
+      position: 'fixed',
+      top: '20px',
+      right: '20px',
+      width: '360px',
+      background: '#111',
+      color: '#fff',
+      padding: '14px',
+      borderRadius: '16px',
+      zIndex: '2147483647',
+      boxShadow: '0 12px 30px rgba(0,0,0,0.35)',
+      fontFamily: 'Arial, sans-serif'
+    });
+
+    const title = make('div', { text: 'Gemini Prompt Queue' }, {
+      fontSize: '16px',
+      fontWeight: '700',
+      marginBottom: '10px'
+    });
+
+    const textarea = make('textarea', {
+      id: 'gmq-prompts',
+      placeholder: 'Paste prompts here. Keep one blank line between prompts.'
+    }, {
+      width: '100%',
+      height: '220px',
+      boxSizing: 'border-box',
+      padding: '10px',
+      borderRadius: '10px',
+      border: '1px solid #444',
+      background: '#1b1b1b',
+      color: '#fff',
+      resize: 'vertical'
+    });
+
+    const row1 = make('div', {}, {
+      display: 'flex',
+      gap: '8px',
+      alignItems: 'center',
+      marginTop: '10px'
+    });
+
+    const label = make('label', { text: 'Delay (ms)' }, {
+      fontSize: '13px'
+    });
+
+    const delayInput = make('input', {
+      id: 'gmq-delay',
+      type: 'number',
+      value: String(DEFAULT_DELAY)
+    }, {
+      flex: '1',
+      padding: '8px',
+      borderRadius: '8px',
+      border: '1px solid #444',
+      background: '#1b1b1b',
+      color: '#fff'
+    });
+
+    row1.appendChild(label);
+    row1.appendChild(delayInput);
+
+    const row2 = make('div', {}, {
+      display: 'flex',
+      gap: '8px',
+      marginTop: '10px'
+    });
+
+    const startBtn = make('button', { id: 'gmq-start', text: 'Start' }, {
+      flex: '1',
+      padding: '10px',
+      border: 'none',
+      borderRadius: '10px',
+      background: '#2e7d32',
+      color: '#fff',
+      fontWeight: '700',
+      cursor: 'pointer'
+    });
+
+    const stopBtn = make('button', { id: 'gmq-stop', text: 'Stop' }, {
+      flex: '1',
+      padding: '10px',
+      border: 'none',
+      borderRadius: '10px',
+      background: '#b71c1c',
+      color: '#fff',
+      fontWeight: '700',
+      cursor: 'pointer'
+    });
+
+    row2.appendChild(startBtn);
+    row2.appendChild(stopBtn);
+
+    const status = make('div', { id: 'gmq-status', text: 'Stopped 0/0' }, {
+      marginTop: '10px',
+      fontSize: '12px',
+      color: '#ccc'
+    });
+
+    const logBox = make('div', { id: 'gmq-log' }, {
+      marginTop: '10px',
+      maxHeight: '140px',
+      overflow: 'auto',
+      background: '#181818',
+      border: '1px solid #333',
+      borderRadius: '10px',
+      padding: '8px',
+      fontSize: '12px'
+    });
+
+    panel.appendChild(title);
+    panel.appendChild(textarea);
+    panel.appendChild(row1);
+    panel.appendChild(row2);
+    panel.appendChild(status);
+    panel.appendChild(logBox);
+
+    document.body.appendChild(panel);
+
+    startBtn.addEventListener('click', startQueue);
+    stopBtn.addEventListener('click', stopQueue);
+
+    log('Panel ready');
+  }
+
+  function ensurePanel() {
+    if (!onGeminiPage()) return;
+    buildPanel();
+  }
+
+  function startObservers() {
+    if (observerStarted) return;
+    observerStarted = true;
+
+    const mo = new MutationObserver(() => {
+      ensurePanel();
+    });
+
+    mo.observe(document.documentElement, {
+      childList: true,
+      subtree: true
+    });
+
+    setInterval(() => {
+      ensurePanel();
+    }, 3000);
+  }
+
+  function init() {
+    if (!onGeminiPage()) return;
+
+    ensurePanel();
+    setTimeout(ensurePanel, 1000);
+    setTimeout(ensurePanel, 3000);
+    setTimeout(ensurePanel, 6000);
+
+    startObservers();
+  }
+
+  init();
+})();
